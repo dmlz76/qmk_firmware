@@ -13,7 +13,8 @@
 //
 // Why the gate: SWD reaches the running nRF's pairing keys (in flash and RAM) and can
 // replace the radio firmware. Rev 1 nRF52805s (the 2026 prototypes) never lock with
-// UICR.APPROTECT erased, and on rev 2 the firmware releases APPROTECT at every boot. Before this bridge
+// UICR.APPROTECT erased, and on rev 2 the firmware releases APPROTECT at every boot, unless
+// the unit was locked on purpose (mm_swd.py flash --lock: UICR.APPROTECT Enabled). Before this bridge
 // nothing on the host could reach either. So memory access takes a press of a button wired
 // to the nRF, which the AVR reads over SWD with the nRF halted. Neither host software nor a
 // broken nRF image can fake that. On the dongle it's the pairing button, S1 on P0.00; on
@@ -29,9 +30,17 @@
 //               If the AHB-AP doesn't answer: pin reset, give the firmware 100 ms to
 //               release APPROTECT, and look again. Still locked (a protected or fresh
 //               module, a broken image, UICR.APPROTECT Enabled, or on rev 2 not
-//               HwDisabled) gets ERASE_ONLY.
+//               HwDisabled) gets ERASE_ONLY, but only within SWD_ERASE_WINDOW_MS of the
+//               AVR powering up: a plug-in (MCUSR PORF or BORF) or the reset pad (EXTRF),
+//               not a watchdog reset, which software can cause. Later, UNLOCK answers
+//               REPLUG and the gate stays CLOSED. The replug stands in for the button,
+//               which the AVR reads through the nRF's memory port and so can't read on
+//               a locked part. Without it, a unit locked on purpose looks just like a new
+//               module, and host software could erase it and flash its own radio
+//               firmware. The window is measured on QMK's ms timer, which the mouse's
+//               watchdog sleep keeps advancing.
 //   ERASE_ONLY  ERASEALL, which returns once the erase is done, and then the part is
-//               blank and the gate OPEN. A working dongle can't be made to look locked
+//               blank and the gate OPEN. A working unit can't be made to look locked
 //               from the host.
 //   OPEN        Everything, until RELEASE or 10 s without a command.
 // A session that halted the nRF or wrote outside its RAM ends in a pin reset, which also
@@ -54,7 +63,8 @@
 //                 of the last UNLOCK, or the reason for ERASE_ONLY. The host tells the
 //                 boards apart by USB PID.
 //   CONNECT    -> [3..6] DPIDR, [7] 1 if the AHB-AP answers
-//   UNLOCK     -> PENDING, then poll INFO for the gate. OK if already OPEN.
+//   UNLOCK     -> PENDING, then poll INFO for the gate. OK if already OPEN. A locked nRF:
+//                 LOCKED (ERASE_ONLY), or REPLUG outside the window after power-up.
 //   RELEASE    Ends the session: debugger detached, pins off, pin reset if needed.
 //   MEM_READ   [2..5] address, [6] words (1..7) -> [3] words, [4..] data
 //   MEM_WRITE  [2..5] address, [6] words (1..6), [7..] data
@@ -70,6 +80,7 @@
 #include <string.h>
 #include "quantum.h"
 #include "raw_hid.h"
+#include "reset_reason.h"
 #include "swd.h"
 
 #define SWD_PROTOCOL_VERSION 1
@@ -99,6 +110,7 @@ enum {
     ST_TIMEOUT,       // no button press in time, or ERASEALL never finished
     ST_LOCKED,        // the AHB-AP doesn't answer
     ST_NRF_OFF,       // the mouse's kill switch holds the nRF in reset
+    ST_REPLUG,        // locked, and the AVR didn't just power up: erasing needs a replug
     ST_SWD = 0x10,    // + SWD_ERR_*
 };
 
@@ -150,6 +162,7 @@ enum {
 #define ERASE_POLL_MS 20
 #define IDLE_TIMEOUT_MS 10000
 #define DEBOUNCE_POLLS 3
+#define SWD_ERASE_WINDOW_MS 10000 // after power-up, for a locked nRF: see the top
 
 static struct {
     uint8_t  gate;
@@ -159,6 +172,7 @@ static struct {
     bool     on;        // pins driven
     bool     connected; // debug powered and the line in sync
     bool     touched;   // see INFO_TOUCHED
+    bool     late;      // SWD_ERASE_WINDOW_MS since power-up have passed
 #ifdef SWD_NRF_SHARED
     bool claimed; // the nRF borrowed from ble_send_buf, until bridge_end()
 #endif
@@ -284,7 +298,20 @@ static void gate_poll_button(void) {
     }
 }
 
+// Whether a locked nRF may be erased: see the top.
+static bool just_powered_up(void) {
+#ifdef MM_SWD_BRIDGE_NO_BUTTON
+    return true;
+#else
+    return !s.late && timer_read() < SWD_ERASE_WINDOW_MS && (g_reset_mcusr & (_BV(PORF) | _BV(EXTRF) | _BV(BORF)));
+#endif
+}
+
 static void swd_bridge_task(void) {
+    // Latched every loop, long before the 16-bit timer could wrap back into the window.
+    if (!s.late && timer_read() >= SWD_ERASE_WINDOW_MS) {
+        s.late = true;
+    }
     if ((s.gate == GATE_CLOSED && !s.on) || timer_elapsed(s.t_poll) < POLL_MS) {
         return;
     }
@@ -319,6 +346,10 @@ static uint8_t cmd_unlock(void) {
         wait_ms(PROBE_WAIT_MS);
         st = bridge_connect();
         if (!st && !nrf_ahb_open()) {
+            if (!just_powered_up()) {
+                gate_fail(ST_REPLUG);
+                return ST_REPLUG;
+            }
             s.gate   = GATE_ERASE_ONLY;
             s.result = ST_LOCKED;
             return ST_LOCKED;

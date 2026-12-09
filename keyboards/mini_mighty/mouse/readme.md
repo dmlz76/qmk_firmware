@@ -35,7 +35,10 @@ flashed, and its RTT log read, over the mouse's own USB, with no J-Link:
 The tool asks for a press of the mouse's erase-bonds button before it can read or write
 the nRF, and the wireless switch must be ON. An app update keeps the BLE bonds and the
 pairing with the dongle. A module that has to be erased whole (new, or locked) needs the
-SoftDevice's .hex as well, as in the last line. The bridge needs raw HID, which leaves no
+SoftDevice's .hex as well, as in the last line. The AVR can't read the button through a
+locked nRF, so it erases one only within 10 s of powering up: the tool asks you to take the
+battery out and replug the mouse. A locked nRF is locked again after flashing, unless you
+pass `--unlock`; `--lock` locks an open one. The bridge needs raw HID, which leaves no
 endpoint for the console, so `-e CONSOLE_ENABLE=yes` builds go without it.
 
 See the [build environment setup](https://docs.qmk.fm/#/getting_started_build_tools) and the [make instructions](https://docs.qmk.fm/#/getting_started_make_guide) for more information. Brand new to QMK? Start with our [Complete Newbs Guide](https://docs.qmk.fm/#/newbs).

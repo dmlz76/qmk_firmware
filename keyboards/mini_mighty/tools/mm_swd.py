@@ -21,9 +21,23 @@ With a dongle and a mouse both plugged in, pick one with --device dongle or --de
 Everything but `info` asks for a press of a button wired to the nRF: the AVR won't open
 the nRF's memory to the host without one. On the dongle that's its (pairing) button; on the
 mouse, its erase-bonds button. The mouse's nRF only acts on that button at boot, and the
-AVR keeps the nRF halted until it's released, so the press can't erase anything. An nRF that
-stays locked (a new module, or firmware that doesn't release APPROTECT) can only be erased
-whole; `flash` offers to do that, and then programs it.
+AVR keeps the nRF halted until it's released, so the press can't erase anything.
+
+A locked nRF (a new module, a unit locked with --lock, or firmware that doesn't release
+APPROTECT) can only be erased whole; `flash` offers to do that, and then programs it. The
+AVR can't read the button through a locked nRF, so it allows that erase only within 10 s
+of powering up: unless the board was just plugged in, the tool asks you to unplug it and
+plug it back in, and carries on when it's back.
+
+    mm_swd.py flash --lock dongle.hex   lock it (APPROTECT): SWD can then only erase it whole,
+                                        which keeps the pairing keys from being read out
+    mm_swd.py flash --unlock dongle.hex leave a locked nRF open after flashing it (RTT, verify)
+
+`flash` keeps the state it finds: a locked nRF is locked again after it's flashed, an open
+one stays open. So a new rev 2 module (BC805M-P, locked from the reel) ends up locked unless
+--unlock is given; a new rev 1 module (BC805M) is open, so production should pass --lock.
+Locking an open unit needs no erase, so its pairings stay. A locked unit can't be read or
+verified, and every update erases its pairings.
 
 The mouse's nRF runs Nordic's S112 SoftDevice (at 0x0) below the application (from
 0x19000). Give `flash` and `verify` several HEX files and they are taken together: an app
@@ -37,6 +51,8 @@ writes UICR itself:
 PSELRESET = P0.21, so the AVR's reset line works, and, on nRF52805 rev 2 and later
 (improved APPROTECT), APPROTECT = HwDisabled (0x5A), which the firmware needs in order to
 release APPROTECT at boot. Rev 1 parts keep APPROTECT erased, which is what leaves them open.
+To lock, it writes APPROTECT = Enabled (0x00) last, after verifying: that locks both
+revisions from the next reset, and the firmware's release at boot then does nothing.
 
 Needs a hidapi binding: `pip install hidapi`, or `pip install hid` plus the hidapi library
 (`brew install hidapi` on macOS). On Linux the raw HID node needs a udev rule, as for
@@ -62,8 +78,8 @@ VID = 0x04D8
 class Board:
     """What differs between the boards with a bridge. Told apart by USB PID."""
 
-    def __init__(self, name, pid, button, wired, reserved, softdevice, crc_words, wipe_warning):
-        self.name, self.pid, self.button, self.wired = name, pid, button, wired
+    def __init__(self, name, pid, button, replug, wired, reserved, softdevice, crc_words, wipe_warning):
+        self.name, self.pid, self.button, self.replug, self.wired = name, pid, button, replug, wired
         self.reserved = reserved  # flash the firmware owns at run time; images must leave it alone
         self.softdevice = softdevice  # the app runs on S112, which sits at 0x0
         self.crc_words = crc_words  # per MEM_CRC32: each one holds the AVR's main loop
@@ -73,6 +89,7 @@ class Board:
 BOARDS = [
     Board('dongle', 0xFFF2,  # TEMP, as in dongle/keyboard.json
           button="the dongle's button",
+          replug='Unplug the dongle and plug it back in.',
           wired='SWD is wired to the AVR (dongle PCB v1.0.0 or later).',
           reserved=range(0x2E000, 0x30000),  # mm_pair A/B
           softdevice=False,
@@ -80,6 +97,8 @@ BOARDS = [
           wipe_warning='Every keyboard and mouse will have to pair again.'),
     Board('mouse', 0xE400,  # as in mouse/info.json
           button="the mouse's erase-bonds button",
+          # On its battery the AVR keeps running with USB unplugged, so that alone isn't a power-up.
+          replug='Take the battery out of the mouse, then unplug it and plug it back in.',
           wired='SWD is wired to the AVR (mouse PCB v1.3.0 or later).',
           reserved=range(0x2C000, 0x30000),  # FDS (BLE bonds), then mm_pair A/B
           softdevice=True,
@@ -99,7 +118,7 @@ CMD_INFO, CMD_CONNECT, CMD_UNLOCK, CMD_RELEASE, CMD_MEM_READ, CMD_MEM_WRITE, CMD
     CMD_ERASEALL, CMD_RESET, CMD_AP_READ, CMD_AP_WRITE = range(0xB0, 0xBB)
 
 ST_OK, ST_PENDING, ST_DENIED, ST_BUSY, ST_BAD_ARGS, ST_NO_WIRING, ST_NOT_CONNECTED, ST_TIMEOUT, ST_LOCKED, \
-    ST_NRF_OFF = range(10)
+    ST_NRF_OFF, ST_REPLUG = range(11)
 ST_SWD = 0x10
 STATUS_TEXT = {
     ST_OK: 'ok',
@@ -112,6 +131,7 @@ STATUS_TEXT = {
     ST_TIMEOUT: 'timed out (waiting for the button, or for an erase-all)',
     ST_LOCKED: "the nRF's debug port is locked",
     ST_NRF_OFF: "the mouse's wireless switch is OFF, which holds the nRF in reset; switch it ON",
+    ST_REPLUG: 'the nRF is locked, and erasing it needs the board to have just been plugged in',
     ST_SWD + 1: 'SWD: the nRF kept answering WAIT',
     ST_SWD + 2: 'SWD: the nRF answered FAULT',
     ST_SWD + 3: 'SWD: no answer from the nRF',
@@ -140,7 +160,8 @@ RAM_START, RAM_END = 0x20000000, 0x20006000
 UICR_START, UICR_END = 0x10001000, 0x10002000
 UICR_PSELRESET0, UICR_PSELRESET1, UICR_APPROTECT = 0x10001200, 0x10001204, 0x10001208
 RESET_PIN = 21  # P0.21, wired to the AVR's PD4 on both boards
-APPROTECT_HWDISABLED = 0x5A
+APPROTECT_HWDISABLED, APPROTECT_ENABLED = 0x5A, 0x00
+REPLUG_WAIT_S = 60  # for each half of a replug
 FICR_INFO_PART = 0x10000100
 FICR_PART_CODE = 0x10000130  # then the revision index, as the nRF MDK's errata checks read them
 NVMC_READY, NVMC_CONFIG, NVMC_ERASEPAGE = 0x4001E400, 0x4001E504, 0x4001E508
@@ -164,8 +185,12 @@ class BridgeError(Exception):
 class Bridge:
     """One board's SWD bridge, over whichever hidapi binding is installed."""
 
-    def __init__(self, path, board):
-        self.board = board
+    def __init__(self, path, board, vid):
+        self.board, self.vid = board, vid
+        self._seq = 0
+        self._open(path)
+
+    def _open(self, path):
         if hasattr(hid, 'Device'):  # `hid` on PyPI (ctypes)
             dev = hid.Device(path=path)
             self._write, self._read = dev.write, lambda n, ms: dev.read(n, ms)
@@ -174,10 +199,11 @@ class Bridge:
             dev.open_path(path)
             self._write, self._read = dev.write, lambda n, ms: bytes(dev.read(n, ms))
         self._close = dev.close
-        self._seq = 0
 
     def close(self):
-        self._close()
+        if self._close:
+            self._close()
+            self._close = None
 
     def cmd(self, cmd, payload=b'', timeout=5.0):
         """Sends one command and returns (status, reply)."""
@@ -248,12 +274,15 @@ class Bridge:
         self.check(CMD_AP_WRITE, struct.pack('<BBI', ap, reg, value))
 
     def unlock(self):
-        """Opens the gate. Returns 'open', or 'locked' when the nRF can only be erased."""
+        """Opens the gate. Returns 'open'; 'locked' when the nRF can only be erased; or 'replug'
+        when it's locked and the AVR won't erase it until it has just powered up."""
         status, _ = self.cmd(CMD_UNLOCK)
         if status == ST_OK:
             return 'open'
         if status == ST_LOCKED:
             return 'locked'
+        if status == ST_REPLUG:
+            return 'replug'
         if status != ST_PENDING:
             raise BridgeError(CMD_UNLOCK, status)
         print(f'Press and release {self.board.button} (within 30 s)...', flush=True)
@@ -266,11 +295,38 @@ class Bridge:
             if gate == GATE_CLOSED:
                 raise BridgeError(CMD_UNLOCK, result)
 
+    def replug(self):
+        """Waits for the board to be unplugged and plugged back in, and opens it again. The AVR
+        then lets a locked nRF be erased for 10 s: it can't read the button through a locked
+        nRF, and host software can't cut a board's power, so the replug shows someone is there."""
+        print(f'{self.board.replug} (Ctrl-C to stop)', flush=True)
+        self.close()
+        for present, what in ((False, 'unplugged'), (True, 'plugged back in')):
+            deadline = time.monotonic() + REPLUG_WAIT_S
+            while bool(board_devices(self.vid, [self.board])) != present:
+                if time.monotonic() > deadline:
+                    sys.exit(f'mm_swd: the {self.board.name} was not {what} within {REPLUG_WAIT_S} s.')
+                time.sleep(0.1)
+        time.sleep(0.5)  # the host may list it a moment before it can be opened
+        self._open(board_devices(self.vid, [self.board])[0][0]['path'])
+        if self.unlock() != 'locked':
+            sys.exit(f"mm_swd: the {self.board.name} is back, but its AVR didn't power up, so it still won't "
+                     'erase the nRF. ' + self.board.replug)
+
     def release(self):
+        if not self._close:
+            return  # closed, waiting for a replug
         try:
             self.cmd(CMD_RELEASE)
         except (BridgeError, TimeoutError, OSError):
             pass
+
+
+def board_devices(vid, boards):
+    """(hidapi device info, Board) for each raw HID interface of these boards plugged in."""
+    return [(d, b) for b in boards for d in hid.enumerate(vid, b.pid)
+            if (d.get('vendor_id'), d.get('product_id')) == (vid, b.pid)
+            and d.get('usage_page') == RAW_USAGE_PAGE and d.get('usage') == RAW_USAGE]
 
 
 def find_board(args):
@@ -281,9 +337,7 @@ def find_board(args):
         boards = [Board(**{**vars(boards[0]), 'pid': args.pid})]
     else:
         boards = [BOARD_BY_NAME[args.device]] if args.device else BOARDS
-    found = [(d, b) for b in boards for d in hid.enumerate(args.vid, b.pid)
-             if (d.get('vendor_id'), d.get('product_id')) == (args.vid, b.pid)
-             and d.get('usage_page') == RAW_USAGE_PAGE and d.get('usage') == RAW_USAGE]
+    found = board_devices(args.vid, boards)
     if not found:
         which = ' or '.join(f'{b.name} (VID {args.vid:04X}, PID {b.pid:04X})' for b in boards)
         sys.exit(f'mm_swd: no {which} with raw HID found. A build with CONSOLE_ENABLE has no bridge, '
@@ -293,7 +347,7 @@ def find_board(args):
         hint = '; pick one with --device' if len({b.name for _, b in found}) > 1 else '; unplug all but one'
         sys.exit(f'mm_swd: more than one board is plugged in ({names}){hint}.')
     info, board = found[0]
-    bridge = Bridge(info['path'], board)
+    bridge = Bridge(info['path'], board, args.vid)
     version, _, flags, _ = bridge.info()
     if version != PROTOCOL_VERSION:
         sys.exit(f'mm_swd: the {board.name} speaks bridge protocol {version}, this tool {PROTOCOL_VERSION}.')
@@ -307,9 +361,9 @@ def session(bridge, allow_locked=False):
     """Unlocks, and always releases at the end, which pin-resets an nRF the session touched."""
     try:
         state = bridge.unlock()
-        if state == 'locked' and not allow_locked:
-            sys.exit("mm_swd: the nRF is locked (a new module, or firmware that doesn't release APPROTECT). "
-                     'Only `flash` can do anything with it, by erasing it whole.')
+        if state != 'open' and not allow_locked:
+            sys.exit("mm_swd: the nRF is locked (a new module, a unit locked with --lock, or firmware that doesn't "
+                     'release APPROTECT). Only `flash` can do anything with it, by erasing it whole.')
         yield state
     finally:
         bridge.release()
@@ -471,21 +525,33 @@ def improved_approtect(bridge):
     return bridge.read_words(FICR_PART_CODE, 2) != [0x0F, 0x00]
 
 
-def write_uicr(bridge):
+def write_uicr(bridge, lock):
     """What a blank UICR needs: the AVR's reset line, and on improved-APPROTECT parts, debug
-    access released at boot. Rev 1 is left with APPROTECT erased: 0x5A isn't defined there."""
+    access released at boot. Rev 1 is left with APPROTECT erased: 0x5A isn't defined there.
+    A part to be locked keeps APPROTECT erased for now: lock_nrf() writes it last."""
     want = {UICR_PSELRESET0: RESET_PIN, UICR_PSELRESET1: RESET_PIN}
-    if improved_approtect(bridge):
+    if not lock and improved_approtect(bridge):
         want[UICR_APPROTECT] = APPROTECT_HWDISABLED
+    uicr_write(bridge, want)
+
+
+def lock_nrf(bridge):
+    """UICR.APPROTECT = Enabled, which locks either revision from the next reset. It only
+    clears bits, so it needs no erase, whether the word reads 0x5A (rev 2) or erased (rev 1).
+    Written after verifying, so a failed flash never leaves a locked part behind."""
+    uicr_write(bridge, {UICR_APPROTECT: APPROTECT_ENABLED})
+
+
+def uicr_write(bridge, want):
     nvmc_wait(bridge)
     bridge.write32(NVMC_CONFIG, NVMC_WEN)
     for addr, value in want.items():
         bridge.write32(addr, value)
         nvmc_wait(bridge)
     bridge.write32(NVMC_CONFIG, NVMC_REN)
-    got = bridge.read_words(UICR_PSELRESET0, 3)
-    if got != [want.get(a, 0xFFFFFFFF) for a in (UICR_PSELRESET0, UICR_PSELRESET1, UICR_APPROTECT)]:
-        sys.exit('mm_swd: UICR reads back as ' + ' '.join(f'0x{w:08X}' for w in got))
+    got = {a: bridge.read32(a) for a in want}
+    if got != want:
+        sys.exit('mm_swd: UICR reads back as ' + ', '.join(f'0x{w:08X} at 0x{a:08X}' for a, w in got.items()))
 
 
 def program(bridge, mem):
@@ -553,6 +619,16 @@ def start_image(bridge):
     bridge.cmd(CMD_MEM_WRITE, struct.pack('<IBI', AIRCR, 1, AIRCR_SYSRESETREQ))
 
 
+def check_locked(bridge):
+    """After lock_nrf() and a restart: pin-resets the nRF, and makes sure the memory port no
+    longer answers."""
+    bridge.check(CMD_RESET)
+    time.sleep(0.15)  # past where the firmware would release APPROTECT, were it allowed to
+    _, open_ = bridge.connect()
+    if open_:
+        sys.exit("mm_swd: the nRF's memory port still answers after locking.")
+
+
 def do_info(bridge, args):
     version, gate, flags, result = bridge.info()
     print(f'Bridge protocol {version}, gate {GATE_TEXT[gate]}, last result: {STATUS_TEXT.get(result, hex(result))}')
@@ -563,7 +639,7 @@ def do_info(bridge, args):
     try:
         dpidr, open_ = bridge.connect()
         print(f'nRF debug port: DPIDR 0x{dpidr:08X}; memory port '
-              + ('open' if open_ else 'locked (new module, or firmware that keeps APPROTECT)'))
+              + ('open' if open_ else 'locked (a new module, a unit locked with --lock, or firmware that keeps APPROTECT)'))
     finally:
         if gate == GATE_CLOSED:
             bridge.release()
@@ -577,12 +653,19 @@ def do_flash(bridge, args):
     if bridge.board.softdevice and args.wipe_pairings:
         check_softdevice(bridge, mem, erased=True)  # before the button, not after it
     with session(bridge, allow_locked=True) as state:
-        wipe = args.wipe_pairings
-        if state == 'locked':
-            print("The nRF is locked: a new module, or firmware that doesn't release APPROTECT.")
+        wipe, lock = args.wipe_pairings, args.lock
+        if state != 'open':
+            lock = not args.unlock  # keep it locked unless told otherwise
+            print("The nRF is locked: a new module, a unit locked with --lock, or firmware that doesn't release APPROTECT.")
             check_softdevice(bridge, mem, erased=True)
-            if not confirm('Programming it means erasing all of it, its pairings included. Continue?', args.yes):
+            after = 'locked again (--unlock leaves it open)' if lock else 'left open'
+            if not confirm(f'Programming it means erasing all of it, its pairings included, and it will be {after}. '
+                           'Continue?', args.yes):
                 return 1
+            # Asked again: the answer may have outlasted the gate's 10 s idle timeout, or the
+            # 10 s after power-up in which the AVR allows the erase.
+            if bridge.unlock() == 'replug':
+                bridge.replug()
             wipe = True
         elif wipe and not confirm(f'Erase the whole nRF, pairings included? {bridge.board.wipe_warning}', args.yes):
             return 1
@@ -591,11 +674,16 @@ def do_flash(bridge, args):
         prepare(bridge)
         check_softdevice(bridge, mem, erased=wipe)
         if wipe:
-            write_uicr(bridge)
+            write_uicr(bridge, lock)
         program(bridge, mem)
         verify(bridge, mem)
+        if lock:
+            lock_nrf(bridge)
         start_image(bridge)
-    print('Done; the nRF is running the new image.')
+        if lock:
+            check_locked(bridge)
+    print('Done; the nRF is running the new image'
+          + (', locked: SWD can now only erase it whole.' if lock else '.'))
     return 0
 
 
@@ -706,6 +794,11 @@ def main():
     f.add_argument('hex', nargs='+')
     f.add_argument('--wipe-pairings', action='store_true', help='erase the whole nRF first, pairings (and bonds) included')
     f.add_argument('-y', '--yes', action='store_true', help="don't ask before erasing everything")
+    lk = f.add_mutually_exclusive_group()
+    lk.add_argument('--lock', action='store_true',
+                    help='lock the nRF (APPROTECT) after flashing: SWD can then only erase it whole, so its '
+                         'pairing keys stay unreadable (default: keep the state it was found in)')
+    lk.add_argument('--unlock', action='store_true', help='leave a locked nRF open after flashing it')
     v = sub.add_parser('verify', help='compare the nRF with Intel HEX images')
     v.add_argument('hex', nargs='+')
     r = sub.add_parser('rtt', help="restart the nRF and print its RTT log")
