@@ -333,6 +333,12 @@ class Progress:
         print(('\r' + text.ljust(self._width)) if self._tty else text, flush=True)
         self._width = 0
 
+    def clear(self):
+        """Erases the status line, for a line that has no closing text."""
+        if self._width:
+            print('\r' + ' ' * self._width + '\r', end='', flush=True)
+            self._width = 0
+
 
 def confirm(question, assume_yes):
     if assume_yes:
@@ -629,13 +635,20 @@ def find_rtt(bridge, args):
             sys.exit(f'mm_swd: no _SEGGER_RTT in {args.elf}')
         return addr
     print('Looking for the RTT control block in RAM (--elf skips this)...', flush=True)
+    # All of RAM is 880 reads, which take a while on the mouse (its AVR runs at 2 MHz) and
+    # looked hung with nothing on screen.
+    progress = Progress()
     tail, chunk = b'', 4 * MEM_READ_MAX * 8
-    for addr in range(RAM_START, RAM_END, chunk):
-        data = tail + bridge.read_bytes(addr, chunk)
-        i = data.find(b'SEGGER RTT\0')
-        if i >= 0:
-            return addr - len(tail) + i
-        tail = data[-15:]
+    try:
+        for addr in range(RAM_START, RAM_END, chunk):
+            progress.update(f'Scanned {(addr - RAM_START) // 1024}/{(RAM_END - RAM_START) // 1024} KB')
+            data = tail + bridge.read_bytes(addr, chunk)
+            i = data.find(b'SEGGER RTT\0')
+            if i >= 0:
+                return addr - len(tail) + i
+            tail = data[-15:]
+    finally:
+        progress.clear()
     sys.exit('mm_swd: no RTT control block in RAM. Is RTT logging built into this nRF image?')
 
 
