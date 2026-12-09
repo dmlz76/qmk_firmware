@@ -60,8 +60,9 @@
 // clear of VIA's 0x01..0x15, and anything else gets [0] = 0xFF back, as VIA answers what it
 // doesn't handle. So a tool probing for VIA can't stumble into the bridge.
 //   INFO       -> [3] protocol version, [4] gate (GATE_*), [5] flags (INFO_*), [6] status
-//                 of the last UNLOCK, or the reason for ERASE_ONLY. The host tells the
-//                 boards apart by USB PID.
+//                 of the last UNLOCK, or the reason for ERASE_ONLY. With INFO_RESET_CAUSE,
+//                 [7] MCUSR as the AVR booted (g_reset_mcusr): after the board drops off
+//                 USB, it says why the AVR reset. The host tells the boards apart by USB PID.
 //   CONNECT    -> [3..6] DPIDR, [7] 1 if the AHB-AP answers
 //   UNLOCK     -> PENDING, then poll INFO for the gate. OK if already OPEN. A locked nRF:
 //                 LOCKED (ERASE_ONLY), or REPLUG outside the window after power-up.
@@ -126,6 +127,7 @@ enum {
 #define INFO_CONNECTED 0x02
 #define INFO_TOUCHED 0x04   // halted or written outside RAM; ending the session resets it
 #define INFO_NO_BUTTON 0x08 // a bench build: UNLOCK doesn't wait for the button
+#define INFO_RESET_CAUSE 0x10 // [7] is the AVR's reset cause
 
 // The nRF pin the gate's button is on, active low.
 #ifndef SWD_GATE_NRF_PIN
@@ -455,12 +457,13 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
             case CMD_INFO:
                 data[3] = SWD_PROTOCOL_VERSION;
                 data[4] = s.gate;
-                data[5] = (s.on || swd_wired() ? INFO_WIRED : 0) | (s.connected ? INFO_CONNECTED : 0) | (s.touched ? INFO_TOUCHED : 0)
+                data[5] = (s.on || swd_wired() ? INFO_WIRED : 0) | (s.connected ? INFO_CONNECTED : 0) | (s.touched ? INFO_TOUCHED : 0) | INFO_RESET_CAUSE
 #ifdef MM_SWD_BRIDGE_NO_BUTTON
                           | INFO_NO_BUTTON
 #endif
                     ;
                 data[6] = s.result;
+                data[7] = g_reset_mcusr;
                 break;
 
             case CMD_CONNECT:

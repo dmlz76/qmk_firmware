@@ -72,6 +72,9 @@ except ImportError as e:
     sys.exit(f'mm_swd: no usable hidapi binding ({e}).\n'
              'Install one: pip install hidapi, or pip install hid plus the hidapi library (brew install hidapi).')
 
+# What a board that drops off USB mid-command raises: OSError from `hidapi`, HIDException from `hid`.
+HID_ERRORS = (OSError,) + ((hid.HIDException,) if hasattr(hid, 'HIDException') else ())
+
 VID = 0x04D8
 
 
@@ -147,7 +150,11 @@ CMD_STATUS_TEXT = {
 GATE_CLOSED, GATE_WAIT_PRESS, GATE_WAIT_RELEASE, GATE_ERASE_ONLY, GATE_OPEN = range(5)
 GATE_TEXT = ['closed', 'waiting for a press', 'waiting for the release', 'erase only (nRF locked)', 'open']
 
-INFO_WIRED, INFO_CONNECTED, INFO_TOUCHED, INFO_NO_BUTTON = 0x01, 0x02, 0x04, 0x08
+INFO_WIRED, INFO_CONNECTED, INFO_TOUCHED, INFO_NO_BUTTON, INFO_RESET_CAUSE = 0x01, 0x02, 0x04, 0x08, 0x10
+
+# The AVR's MCUSR flags, as INFO reports them from boot. None at all means the AVR jumped to 0
+# itself: a crash, or a software reset.
+MCUSR_FLAGS = [(0x01, 'power-on'), (0x02, 'reset pin'), (0x04, 'brown-out'), (0x08, 'watchdog'), (0x20, 'USB bus reset')]
 
 MEM_READ_MAX, MEM_WRITE_MAX, CRC_MAX_WORDS = 7, 6, 256
 
@@ -188,6 +195,7 @@ class Bridge:
     def __init__(self, path, board, vid):
         self.board, self.vid = board, vid
         self._seq = 0
+        self.avr_mcusr = None  # from INFO, when the firmware reports it
         self._open(path)
 
     def _open(self, path):
@@ -228,6 +236,7 @@ class Bridge:
 
     def info(self):
         r = self.check(CMD_INFO)
+        self.avr_mcusr = r[7] if r[5] & INFO_RESET_CAUSE else None
         return r[3], r[4], r[5], r[6]  # version, gate, flags, last result
 
     def connect(self):
@@ -318,7 +327,7 @@ class Bridge:
             return  # closed, waiting for a replug
         try:
             self.cmd(CMD_RELEASE)
-        except (BridgeError, TimeoutError, OSError):
+        except (BridgeError,) + HID_ERRORS:
             pass
 
 
@@ -632,6 +641,11 @@ def check_locked(bridge):
 def do_info(bridge, args):
     version, gate, flags, result = bridge.info()
     print(f'Bridge protocol {version}, gate {GATE_TEXT[gate]}, last result: {STATUS_TEXT.get(result, hex(result))}')
+    if bridge.avr_mcusr is not None:
+        causes = [name for bit, name in MCUSR_FLAGS if bridge.avr_mcusr & bit]
+        print(f"The {bridge.board.name}'s AVR last reset by "
+              + (' + '.join(causes) if causes else 'jumping to 0 itself (a crash, or a software reset)')
+              + f' (MCUSR 0x{bridge.avr_mcusr:02X}).')
     if not flags & INFO_WIRED:
         print(STATUS_TEXT[ST_NO_WIRING])
         return
@@ -815,6 +829,9 @@ def main():
         return handler[args.command](bridge, args) or 0
     except BridgeError as e:
         sys.exit(f'mm_swd: {e}')
+    except HID_ERRORS as e:  # TimeoutError is an OSError too
+        sys.exit(f'mm_swd: the {bridge.board.name} stopped answering ({e}). If it dropped off USB, its AVR '
+                 'reset: `mm_swd.py info` says why. Run the command again; a flash starts over.')
     except KeyboardInterrupt:
         sys.exit(130)
     finally:
