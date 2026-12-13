@@ -12,6 +12,11 @@ bool send_buf_enqueue(const transfer_blob_t *blob);
 // report, never leave a key/button stuck. Returns true if an entry was dropped.
 bool send_buf_force_enqueue(const transfer_blob_t *blob);
 
+// Bring the nRF up now instead of at the first queued blob, with a fresh BLE idle
+// period. Non-blocking: send_buf_send_one() finishes the reset/init window. Does nothing
+// while the kill switch holds the nRF in reset.
+void send_buf_wake(void);
+
 #ifdef MM_SWD_BRIDGE_ENABLE
 // For common/swd_bridge.c, which borrows the nRF for an SWD session.
 //

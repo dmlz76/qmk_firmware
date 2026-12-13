@@ -6,8 +6,11 @@
 #include "reset_reason.h"
 #include "gpio.h"
 #include "debug.h"
+#include "suspend.h"
+#include "lufa.h"
 #include <string.h>
 #include <assert.h>
+#include <util/atomic.h>
 
 #define Timeout 150             /* milliseconds */
 #define ShortTimeout 10         /* milliseconds */
@@ -40,8 +43,77 @@ void bluetooth_init(void) {
     send_buf_init(RST_PIN, SLEEP_PIN);
 }
 
+// USB unplug, on a keyboard that keeps running through it.
+//
+// QMK's AUTO routing sends to USB while usb_connected_state() is true, and on LUFA that
+// is the controller's address-enable bit (UDADDR.ADDEN). Only a power-on reset, a USB
+// bus reset or clearing USBE clears it (doc7766 §22.7). Losing VBUS doesn't, and QMK's
+// EVENT_USB_Device_Disconnect() leaves the controller enabled. A bus-powered keyboard
+// never notices, because pulling the cable resets its MCU. This one runs on from the
+// cells, so after an unplug the bit could stay set: every report went to the LUFA
+// driver, which dropped it, and nothing reached the nRF. An nRF that BLE_OFF_TIMEOUT_MS
+// had put to sleep during the USB session stayed asleep, since only a queued blob wakes
+// it (PCB v4.0.0, 2026-12-12).
+//
+// The data lines can't tell an unplug from a suspended host: either way the bus goes
+// idle and the controller reports a suspend, and a suspended device has to keep its
+// address. VBUS can, which is how USB 2.0 has a self-powered device detect a detach.
+// Once VBUS is gone, put the controller back in the state setup_usb() leaves on a boot
+// with no cable. That clears the address, so AUTO picks Bluetooth. The next plug-in
+// then enumerates as it does after a battery boot: QMK's EVENT_USB_Device_Connect()
+// finds the controller initialised and leaves it alone.
+//
+// The nRF is woken here instead of at the first key, so it is already reconnecting
+// while the user starts typing.
+static bool s_usb_detached = false; // controller just reset, nRF not woken yet
+
+// Safe from the main loop and from QMK's suspend loop. With the cable in it is one
+// register read.
+static void usb_detach_check(void) {
+    if (USB_VBUS_GetStatus()) {
+        return;
+    }
+    if (USB_DeviceState == DEVICE_STATE_Unattached && !USB_Device_IsAddressSet()) {
+        return; // already in the power-on state: a battery boot, or reset here before
+    }
+
+#ifdef CONSOLE_ENABLE
+    // Nobody is listening now; console_buffer keeps it for the next plug-in. The state
+    // tells which way LUFA ended up after the unplug: 0 Unattached (VBUSTI), 4
+    // Configured (a WAKEUPI after VBUSTI), 5 Suspended (QMK's suspend loop).
+    if (debug_enable) {
+        uprintf("usb_detach: state %u addr %u\n", USB_DeviceState, USB_Device_IsAddressSet() ? 1 : 0);
+    }
+#endif
+
+    // As at boot, where setup_usb() runs before sei(): nothing USB fires halfway through.
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        USB_Disable();
+        USB_Init();
+        USB_Device_EnableSOFEvents(); // as setup_usb(), for the console flush
+    }
+    s_usb_detached = true;
+}
+
 void bluetooth_task(void) {
+    usb_detach_check();
+    if (s_usb_detached) {
+        s_usb_detached = false;
+        send_buf_wake();
+    }
     send_buf_send_one(ShortTimeout);
+}
+
+// QMK's suspend loop (protocol_pre_task() in lufa.c) spins while USB_DeviceState is
+// Suspended and never reaches bluetooth_task(). LUFA's VBUSTI handler normally moves
+// it to Unattached on an unplug, which ends the loop, but if that state is ever
+// overwritten, this check still gets the keyboard out. mcu_power_down() also gets
+// here, in the same pass as bluetooth_task()'s check, so it can only catch a VBUS
+// that fell in between. The routing is fixed at once, and the nRF wake waits for the
+// nap to end: the first key, or MCU_POWER_DOWN_WDTO at most.
+void suspend_power_down_kb(void) {
+    usb_detach_check();
+    suspend_power_down_user();
 }
 
 void bluetooth_send_keyboard(report_keyboard_t *report) {

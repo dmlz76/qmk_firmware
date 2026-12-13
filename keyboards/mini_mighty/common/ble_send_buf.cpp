@@ -873,6 +873,18 @@ void power_savings_off() {
 #endif
 }
 
+void send_buf_wake(void) {
+#if ENABLE_POWER_SAVINGS
+    // As after the kill switch and an SWD session: the idle clock has been running
+    // against an empty queue (on USB nothing is queued at all), so without a fresh
+    // baseline power_savings_on() would put the radio straight back to sleep.
+    s_last_processed_blob_time = timer_read32();
+#endif
+    // The radio is only ever put to sleep by power_savings_on(), which leaves
+    // POWER_SAVE_STATE_BLE set, so this reboots it exactly when it is asleep.
+    power_savings_off();
+}
+
 bool send_buf_send_one(uint16_t timeout) {
 #if BLE_KILL_SWITCH_ACTIVE
     kill_switch_task();
