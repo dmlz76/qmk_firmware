@@ -62,6 +62,9 @@ extern "C" {
 
 static uint32_t s_last_processed_blob_time = 0;
 static uint8_t  s_power_save_state         = 0;
+#    ifdef CONSOLE_ENABLE
+static bool s_mcu_sleep_logged = false; // this sleep's first nap has printed
+#    endif
 #endif
 
 // Depth pairs with the nRF's capture ring, which is 64 slots / 63 usable. If
@@ -543,7 +546,13 @@ static void mcu_power_down() {
     }
 
 #ifdef CONSOLE_ENABLE
-    uprintf("mcu_power_down\n");
+    // Once per sleep, not every nap. At MCU_POWER_DOWN_WDTO (8 s on kbd_wireless) a
+    // line per nap filled kbd_wireless's 512 B console buffer in ~4–5 min unplugged,
+    // pushing out what was printed as the sleep began (its usb_detach line).
+    if (!s_mcu_sleep_logged) {
+        s_mcu_sleep_logged = true;
+        uprintf("mcu_power_down\n");
+    }
 #endif
 
     suspend_power_down_quantum();
@@ -839,6 +848,14 @@ void send_buf_init(uint8_t resetPin, uint8_t sleepPin) {
 void power_savings_on() {
 #if ENABLE_POWER_SAVINGS
     uint32_t time_diff = timer_elapsed32(s_last_processed_blob_time);
+#    ifdef CONSOLE_ENABLE
+    // Not napping, so the next nap starts a new sleep. Every way out of a sleep
+    // clears POWER_SAVE_STATE_MCU: a key, a blob (power_savings_off()), a host on
+    // the bus, the kill switch. Between the naps of one sleep it stays set.
+    if (!(s_power_save_state & POWER_SAVE_STATE_MCU)) {
+        s_mcu_sleep_logged = false;
+    }
+#    endif
     // Gate the MCU sleep on the *matrix* going quiet as well as the blob queue.
     // Not every key event produces a blob (layer keys, mod holds), so blob idle
     // time alone can decide to sleep while the user is mid-interaction.

@@ -10,9 +10,11 @@
 // of a USB disturbance — the ones we most want to see.
 //
 // This queues all print/uprintf output into a RAM ring buffer instead, and
-// drains it to the real console only once it's ready. Nothing is lost (short of
-// overflowing the ring, which drops oldest), and one-shot prints (e.g. the reset
-// reason) survive until a console attaches — so they no longer need re-emitting.
+// drains it to the real console once USB has been configured for
+// CONSOLE_BUFFER_HOLD_MS (3 s), by when qmk console has had time to open the
+// device. Nothing is lost if one did (short of overflowing the ring, which drops
+// oldest), and one-shot prints (e.g. the reset reason) survive a replug, so they
+// no longer need re-emitting.
 
 #ifdef __cplusplus
 extern "C" {

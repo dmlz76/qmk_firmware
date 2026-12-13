@@ -103,7 +103,7 @@ void keyboard_post_init_user(void) {
 
 void housekeeping_task_user(void) {
     // Reset reason is printed once (buffered); the console buffer holds it until
-    // a listener attaches, then drains it here along with all other output.
+    // USB has been configured for 3 s, then drains it here along with all other output.
     reset_reason_task();
     console_buffer_flush_task();
 }

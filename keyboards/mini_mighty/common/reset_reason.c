@@ -36,8 +36,8 @@ void grab_reset_mcusr(void) {
 
 void reset_reason_task(void) {
 #ifdef CONSOLE_ENABLE
-    // Print once. The RAM console buffer (console_buffer.c) holds it until a
-    // listener attaches and then drains it, so the old windowed/continuous
+    // Print once. The RAM console buffer (console_buffer.c) holds it until USB has
+    // been configured for 3 s and then drains it, so the old windowed/continuous
     // re-emit is no longer needed. A fresh line appearing therefore means a real
     // (re)boot occurred — handy for telling a reboot from a non-reboot event.
     // Raw MCUSR byte + bit legend. Bits: POR=0x01 EXT=0x02 BOD=0x04 WDT=0x08;
