@@ -8,6 +8,9 @@
 #include "debug.h"
 #include "suspend.h"
 #include "lufa.h"
+#ifdef OS_DETECTION_ENABLE
+#    include "os_detection.h"
+#endif
 #include <string.h>
 #include <assert.h>
 #include <util/atomic.h>
@@ -91,6 +94,13 @@ static void usb_detach_check(void) {
         USB_Disable();
         USB_Init();
         USB_Device_EnableSOFEvents(); // as setup_usb(), for the console flush
+#ifdef OS_DETECTION_ENABLE
+        // Start the next host's detection from nothing, as a boot would. The counts
+        // otherwise pile up across hosts: Windows' setups, plus a Mac's after it, still
+        // pass the Windows test, which os_detection.c checks first. Inside the block
+        // because the USB interrupt writes the same state.
+        erase_wlength_data();
+#endif
     }
     s_usb_detached = true;
 }

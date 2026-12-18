@@ -41,8 +41,31 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 };
 // clang-format on
 
+// Cmd and Option are swapped for an Apple host by whatever talks to that host: this
+// layer over USB, the nRF over BLE (mini_mighty_ble_is_conn_apple_host()), the dongle
+// over GZLL. So _MAC applies only while reports go to USB, and the OS is USB's. Picking
+// it from the OS alone swapped twice after an unplug from a Mac (PCB v4.0.0, which
+// keeps running through it): the layer stayed _MAC, the reports went to the nRF, and
+// the nRF swapped them back. The route and the OS each change on their own, so both
+// hooks call this.
+static connection_host_t s_route = CONNECTION_HOST_NONE;
+
+static void update_default_layer(void) {
+    os_variant_t os  = detected_host_os();
+    bool         mac = s_route == CONNECTION_HOST_USB && (os == OS_MACOS || os == OS_IOS);
+    set_single_default_layer(mac ? _MAC : _PC);
+}
+
+// Defined weak in tmk_core/protocol/host.c, with no prototype in host.h. host_task()
+// calls it on every route change, right after clear_keyboard(), so nothing is held
+// across the layer switch.
+void host_connect_active_driver_user(connection_host_t host);
+void host_connect_active_driver_user(connection_host_t host) {
+    s_route = host;
+    update_default_layer();
+}
+
 bool process_detected_host_os_user(os_variant_t os) {
-#ifndef FORCE_OUTPUT_BLUETOOTH
 #ifdef CONSOLE_ENABLE
     switch (os) {
         case OS_MACOS:
@@ -62,14 +85,7 @@ bool process_detected_host_os_user(os_variant_t os) {
             break;
     }
 #endif
-    /* If Apple, swap to macOS layer. */
-    if (os == OS_MACOS || os == OS_IOS) {
-        set_single_default_layer(_MAC);
-    }
-    else /* Else use PC layer */ {
-        set_single_default_layer(_PC);
-    }
-#endif
+    update_default_layer();
     return true;
 }
 
